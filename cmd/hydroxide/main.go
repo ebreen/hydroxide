@@ -34,7 +34,7 @@ import (
 
 const (
 	defaultAPIEndpoint = "https://mail.proton.me/api"
-	defaultAppVersion  = "Other"
+	defaultAppVersion  = "web-mail@5.0.144.10"
 )
 
 var (
