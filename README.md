@@ -5,6 +5,11 @@
 A third-party, open-source ProtonMail bridge. For power users only, designed to
 run on a server.
 
+> **Fork attribution:** This repository is a fork of upstream
+> [emersion/hydroxide](https://github.com/emersion/hydroxide) (MIT licensed),
+> extended with strict single-address isolation (`-only-address`) and Docker
+> packaging.
+
 hydroxide supports CardDAV, IMAP and SMTP.
 
 Rationale:
@@ -36,10 +41,9 @@ setup information.
 
 ### Installing
 
-Start by installing hydroxide:
+Start by building hydroxide:
 
 ```shell
-git clone https://github.com/emersion/hydroxide.git
 go build ./cmd/hydroxide
 ```
 
@@ -101,16 +105,111 @@ For now, it only supports unencrypted local connections.
 hydroxide imap
 ```
 
+## Single-Address Isolation (`-only-address`)
+
+If your ProtonMail account has multiple addresses or aliases and you want to
+expose **only one** address to an IMAP/SMTP client (for example, a dedicated
+bot or service address), pass `-only-address <email>` or set the
+`HYDROXIDE_ONLY_ADDRESS` environment variable:
+
+```shell
+# Recommended: disable CardDAV when isolating a single address
+hydroxide -disable-carddav serve -only-address bot@example.com
+
+# Also supported on standalone imap and smtp subcommands (or as a global flag)
+hydroxide imap -only-address bot@example.com
+hydroxide smtp -only-address bot@example.com
+
+# Environment variable fallback (CLI -only-address takes precedence when both are set)
+HYDROXIDE_ONLY_ADDRESS=bot@example.com hydroxide -disable-carddav serve
+```
+
+### Isolation Guarantees (Fail-Closed)
+
+* **Address validation**: On IMAP and SMTP login, the configured email is
+  resolved case-insensitively against the account's ProtonMail addresses and
+  must be enabled (`Status == AddressEnabled`, `Receive != 0`). If the address
+  is missing or disabled, authentication fails closed and no mailbox or SMTP
+  session is granted.
+* **IMAP isolation**:
+  * Sync requests filter by `AddressID` on `/messages`, and client-side checks
+    verify `msg.AddressID == allowedAddressID` on every cached/returned message.
+  * Account-wide `/messages/count` and event `MessageCounts` are never used;
+    `STATUS` message and unseen counts are computed exclusively from messages
+    belonging to the allowed address.
+  * Event updates (`EventCreate`, `EventUpdate`, `EventUpdateFlags`,
+    `EventDelete`) for other `AddressID`s are ignored and never written to the
+    local database or emitted to IMAP clients.
+  * Local BoltDB cache files are scoped per allowed `AddressID` so full-account
+    caches are never mixed with isolated caches.
+  * Read (`GetMessage`) and mutation (`STORE`, `COPY`, `MOVE`, `EXPUNGE`)
+    operations fail closed if a message outside the allowed `AddressID` is
+    referenced.
+  * `APPEND` (creating drafts) is forced to use the allowed `AddressID` and
+    fails closed if the target address or its private key is unavailable.
+* **SMTP isolation**:
+  * Any `MAIL FROM` that does not match `-only-address` (case-insensitive) is
+    rejected with SMTP `550 5.7.1`.
+  * MIME `From:` header and Proton draft/sender resolution are also strictly
+    restricted to the allowed address.
+
+### Security Notes
+
+* **Disable CardDAV (`-disable-carddav`)**: Proton contacts are account-wide
+  and are **not** isolated by `-only-address`. When running `hydroxide serve`
+  with `-only-address` and without `-disable-carddav`, hydroxide logs a warning
+  and recommends passing `-disable-carddav`.
+* **Account-level folder/label names**: ProtonMail custom folder and label
+  names are account-wide metadata. Messages inside them remain strictly
+  filtered to `-only-address`, so folders with no mail for that address appear
+  empty.
+* **Bridge credentials**: The bridge password unlocks the ProtonMail session
+  stored in `auth.json`. Keep `auth.json` and the bridge password scoped to the
+  isolated hydroxide process and never expose the `auth.json` file to untrusted
+  clients.
+
+## Docker
+
+Build the multi-stage container image:
+
+```shell
+docker build -t hydroxide .
+```
+
+Authenticate your ProtonMail account once into a persistent volume (save the
+printed bridge password):
+
+```shell
+docker run -it --rm \
+  -v hydroxide-config:/home/hydroxide/.config/hydroxide \
+  hydroxide auth <username>
+```
+
+Run hydroxide with single-address isolation (IMAP + SMTP only, CardDAV disabled):
+
+```shell
+docker run -d --name hydroxide \
+  -v hydroxide-config:/home/hydroxide/.config/hydroxide \
+  -e HYDROXIDE_ONLY_ADDRESS=bot@example.com \
+  -p 127.0.0.1:1025:1025 \
+  -p 127.0.0.1:1143:1143 \
+  hydroxide \
+  -smtp-host 0.0.0.0 \
+  -imap-host 0.0.0.0 \
+  -disable-carddav \
+  serve
+```
+
 ## Contributing
 
-This project is [casually maintained]: pull requests are welcome, but the
-maintainer is busy with lots of other things and will be slow to respond.
+Upstream project: [emersion/hydroxide](https://github.com/emersion/hydroxide)
+([casually maintained]).
 
 Also see [CONTRIBUTING.md].
 
 ## License
 
-MIT
+MIT (see [LICENSE](LICENSE)).
 
 [casually maintained]: https://casuallymaintained.tech/
 [CONTRIBUTING.md]: https://github.com/emersion/.github/blob/main/CONTRIBUTING.md

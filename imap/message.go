@@ -46,15 +46,31 @@ func protonmailAddressList(addresses []*mail.Address) []*protonmail.MessageAddre
 	return l
 }
 
-func draftMessageFromHeader(header mail.Header) (*protonmail.Message, error) {
+func draftMessageFromHeader(header mail.Header, forcedFrom *protonmail.Address) (*protonmail.Message, error) {
 	subject, _ := header.Subject()
 	fromList, _ := header.AddressList("From")
 	toList, _ := header.AddressList("To")
 	ccList, _ := header.AddressList("Cc")
 	bccList, _ := header.AddressList("Bcc")
 
-	if len(fromList) != 1 {
-		return nil, errors.New("the From field must contain exactly one address")
+	var sender *protonmail.MessageAddress
+	if forcedFrom != nil {
+		senderName := forcedFrom.DisplayName
+		if len(fromList) > 0 && fromList[0] != nil && fromList[0].Name != "" {
+			senderName = fromList[0].Name
+		}
+		sender = &protonmail.MessageAddress{
+			Address: forcedFrom.Email,
+			Name:    senderName,
+		}
+	} else {
+		if len(fromList) != 1 {
+			return nil, errors.New("the From field must contain exactly one address")
+		}
+		sender = &protonmail.MessageAddress{
+			Address: fromList[0].Address,
+			Name:    fromList[0].Name,
+		}
 	}
 
 	return &protonmail.Message{
@@ -63,10 +79,7 @@ func draftMessageFromHeader(header mail.Header) (*protonmail.Message, error) {
 		BCCList: protonmailAddressList(bccList),
 		Subject: subject,
 		Header:  formatHeader(header),
-		Sender: &protonmail.MessageAddress{
-			Address: fromList[0].Address,
-			Name:    fromList[0].Name,
-		},
+		Sender:  sender,
 	}, nil
 }
 
@@ -128,10 +141,31 @@ func splitMIMEType(t string) (string, string) {
 	return parts[0], parts[1]
 }
 
+func (mbox *mailbox) getAllowedMessage(apiID string) (*protonmail.Message, error) {
+	if mbox.u.allowedAddressID != "" {
+		cached, err := mbox.u.db.Message(apiID)
+		if err != nil {
+			return nil, err
+		}
+		if !mbox.u.isAllowedMessage(cached) {
+			return nil, errAddressNotAllowed
+		}
+	}
+
+	msg, err := mbox.u.c.GetMessage(apiID)
+	if err != nil {
+		return nil, err
+	}
+	if !mbox.u.isAllowedMessage(msg) {
+		return nil, errAddressNotAllowed
+	}
+	return msg, nil
+}
+
 func (mbox *mailbox) fetchBodyStructure(msg *protonmail.Message, extended bool) (*imap.BodyStructure, error) {
 	if msg.NumAttachments > 0 {
 		var err error
-		msg, err = mbox.u.c.GetMessage(msg.ID)
+		msg, err = mbox.getAllowedMessage(msg.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -281,7 +315,7 @@ func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.Bod
 
 		switch section.Specifier {
 		case imap.EntireSpecifier, imap.TextSpecifier:
-			msg, err := mbox.u.c.GetMessage(msg.ID)
+			msg, err := mbox.getAllowedMessage(msg.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -327,7 +361,7 @@ func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.Bod
 			// TODO: only fetch the message if the body is needed
 			// For now we fetch it in all cases because the MIME type is not included
 			// in the cached message, and inlineHeader needs it
-			msg, err := mbox.u.c.GetMessage(msg.ID)
+			msg, err := mbox.getAllowedMessage(msg.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -342,7 +376,7 @@ func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.Bod
 				return nil, errors.New("invalid attachment section path")
 			}
 
-			msg, err := mbox.u.c.GetMessage(msg.ID)
+			msg, err := mbox.getAllowedMessage(msg.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -395,24 +429,34 @@ func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.Bod
 	return l, nil
 }
 
-func createMessage(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, r io.Reader) (*protonmail.Message, error) {
+func createMessage(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, allowedAddr *protonmail.Address, r io.Reader) (*protonmail.Message, error) {
+	if allowedAddr != nil {
+		if allowedAddr.ID == "" || allowedAddr.Status != protonmail.AddressEnabled || allowedAddr.Receive == 0 {
+			return nil, errors.New("allowed address is unavailable or disabled")
+		}
+	}
+
 	// Parse the incoming MIME message header
 	mr, err := mail.CreateReader(r)
 	if err != nil {
 		return nil, err
 	}
 
-	msg, err := draftMessageFromHeader(mr.Header)
+	msg, err := draftMessageFromHeader(mr.Header, allowedAddr)
 	if err != nil {
 		return nil, err
 	}
 
-	fromAddrStr := msg.Sender.Address
 	var fromAddr *protonmail.Address
-	for _, addr := range addrs {
-		if strings.EqualFold(addr.Email, fromAddrStr) {
-			fromAddr = addr
-			break
+	if allowedAddr != nil {
+		fromAddr = allowedAddr
+	} else {
+		fromAddrStr := msg.Sender.Address
+		for _, addr := range addrs {
+			if strings.EqualFold(addr.Email, fromAddrStr) {
+				fromAddr = addr
+				break
+			}
 		}
 	}
 	if fromAddr == nil {

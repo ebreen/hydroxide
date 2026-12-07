@@ -57,6 +57,10 @@ func bccFromRest(rcpt []string, ignoreMails []*mail.Address) []*mail.Address {
 }
 
 func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, rcpt []string, r io.Reader) error {
+	return sendMail(c, u, privateKeys, addrs, nil, rcpt, r)
+}
+
+func sendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, allowedAddr *protonmail.Address, rcpt []string, r io.Reader) error {
 	// Parse the incoming MIME message header
 	mr, err := mail.CreateReader(r)
 	if err != nil {
@@ -83,10 +87,28 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 	rawFrom := fromList[0]
 	fromAddrStr := rawFrom.Address
 	var fromAddr *protonmail.Address
-	for _, addr := range addrs {
-		if strings.EqualFold(addr.Email, fromAddrStr) {
-			fromAddr = addr
-			break
+	if allowedAddr != nil {
+		if allowedAddr.ID == "" || allowedAddr.Status != protonmail.AddressEnabled || allowedAddr.Receive == 0 {
+			return &smtp.SMTPError{
+				Code:         550,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+				Message:      "allowed sender address is unavailable or disabled",
+			}
+		}
+		if !strings.EqualFold(strings.TrimSpace(fromAddrStr), allowedAddr.Email) {
+			return &smtp.SMTPError{
+				Code:         550,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+				Message:      fmt.Sprintf("sender address %q is not allowed; only %q is permitted", fromAddrStr, allowedAddr.Email),
+			}
+		}
+		fromAddr = allowedAddr
+	} else {
+		for _, addr := range addrs {
+			if strings.EqualFold(addr.Email, fromAddrStr) {
+				fromAddr = addr
+				break
+			}
 		}
 	}
 	if fromAddr == nil {
@@ -157,7 +179,7 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 		if err != nil {
 			return err
 		}
-		if total == 1 {
+		if total == 1 && len(msgs) > 0 && msgs[0].AddressID == fromAddr.ID {
 			parentID = msgs[0].ID
 		}
 	}
@@ -374,7 +396,9 @@ type session struct {
 	u           *protonmail.User
 	privateKeys openpgp.EntityList
 	addrs       []*protonmail.Address
+	allowedAddr *protonmail.Address
 
+	mailFrom     string
 	allReceivers []string
 }
 
@@ -393,6 +417,10 @@ func (s *session) authPlain(username, password string) error {
 		return err
 	}
 
+	return s.initSession(username, c, privateKeys)
+}
+
+func (s *session) initSession(username string, c *protonmail.Client, privateKeys openpgp.EntityList) error {
 	u, err := c.GetCurrentUser()
 	if err != nil {
 		return err
@@ -403,13 +431,31 @@ func (s *session) authPlain(username, password string) error {
 		return err
 	}
 
+	var allowedAddr *protonmail.Address
+	if s.be.onlyAddress != "" {
+		allowedAddr, err = protonmail.ResolveAddress(addrs, s.be.onlyAddress)
+		if err != nil {
+			return &smtp.SMTPError{
+				Code:         535,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 8},
+				Message:      fmt.Sprintf("only-address validation failed: %v", err),
+			}
+		}
+		addrs = []*protonmail.Address{allowedAddr}
+	}
+
 	// TODO: decrypt private keys in u.Addresses
 
-	log.Printf("%s logged in", username)
+	if allowedAddr != nil {
+		log.Printf("%s logged in via SMTP (restricted to address %q)", username, allowedAddr.Email)
+	} else {
+		log.Printf("%s logged in", username)
+	}
 	s.c = c
 	s.u = u
 	s.privateKeys = privateKeys
 	s.addrs = addrs
+	s.allowedAddr = allowedAddr
 	return nil
 }
 
@@ -426,6 +472,23 @@ func (s *session) Mail(from string, options *smtp.MailOptions) error {
 	if s.c == nil {
 		return smtp.ErrAuthRequired
 	}
+	if s.be.onlyAddress != "" {
+		if s.allowedAddr == nil {
+			return &smtp.SMTPError{
+				Code:         550,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+				Message:      "allowed sender address is not configured",
+			}
+		}
+		if !strings.EqualFold(strings.TrimSpace(from), s.allowedAddr.Email) {
+			return &smtp.SMTPError{
+				Code:         550,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+				Message:      fmt.Sprintf("sender address %q is not allowed; only %q is permitted", from, s.allowedAddr.Email),
+			}
+		}
+	}
+	s.mailFrom = from
 	return nil
 }
 
@@ -444,10 +507,20 @@ func (s *session) Data(r io.Reader) error {
 	if s.c == nil {
 		return smtp.ErrAuthRequired
 	}
-	return SendMail(s.c, s.u, s.privateKeys, s.addrs, s.allReceivers, r)
+	if s.be.onlyAddress != "" {
+		if s.allowedAddr == nil || !strings.EqualFold(strings.TrimSpace(s.mailFrom), s.allowedAddr.Email) {
+			return &smtp.SMTPError{
+				Code:         550,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+				Message:      fmt.Sprintf("sender address %q is not allowed; only %q is permitted", s.mailFrom, s.be.onlyAddress),
+			}
+		}
+	}
+	return sendMail(s.c, s.u, s.privateKeys, s.addrs, s.allowedAddr, s.allReceivers, r)
 }
 
 func (s *session) Reset() {
+	s.mailFrom = ""
 	s.allReceivers = nil
 }
 
@@ -457,7 +530,8 @@ func (s *session) Logout() error {
 }
 
 type backend struct {
-	sessions *auth.Manager
+	sessions    *auth.Manager
+	onlyAddress string
 }
 
 func (be *backend) NewSession(_ *smtp.Conn) (smtp.Session, error) {
@@ -465,5 +539,12 @@ func (be *backend) NewSession(_ *smtp.Conn) (smtp.Session, error) {
 }
 
 func New(sessions *auth.Manager) smtp.Backend {
-	return &backend{sessions}
+	return NewWithOnlyAddress(sessions, "")
+}
+
+func NewWithOnlyAddress(sessions *auth.Manager, onlyAddress string) smtp.Backend {
+	return &backend{
+		sessions:    sessions,
+		onlyAddress: strings.TrimSpace(onlyAddress),
+	}
 }

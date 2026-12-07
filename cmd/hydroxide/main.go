@@ -78,8 +78,18 @@ func askBridgePass() (string, error) {
 	return string(b), err
 }
 
-func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsConfig *tls.Config) error {
-	be := smtpbackend.New(authManager)
+func resolveOnlyAddress(subFlag, globalFlag, envVal string) string {
+	if v := strings.TrimSpace(subFlag); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(globalFlag); v != "" {
+		return v
+	}
+	return strings.TrimSpace(envVal)
+}
+
+func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsConfig *tls.Config, onlyAddress string) error {
+	be := smtpbackend.NewWithOnlyAddress(authManager, onlyAddress)
 	s := smtp.NewServer(be)
 	s.Addr = addr
 	s.Domain = "localhost" // TODO: make this configurable
@@ -89,6 +99,9 @@ func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsC
 		s.Debug = os.Stdout
 	}
 
+	if onlyAddress != "" {
+		log.Printf("SMTP server restricted to single address: %s", onlyAddress)
+	}
 	if s.TLSConfig != nil {
 		log.Println("SMTP server listening with TLS on", s.Addr)
 		return s.ListenAndServeTLS()
@@ -98,8 +111,8 @@ func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsC
 	return s.ListenAndServe()
 }
 
-func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
-	be := imapbackend.New(authManager, eventsManager)
+func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config, onlyAddress string) error {
+	be := imapbackend.NewWithOnlyAddress(authManager, eventsManager, onlyAddress)
 	s := imapserver.New(be)
 	s.Addr = addr
 	s.AllowInsecureAuth = tlsConfig == nil
@@ -108,6 +121,9 @@ func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, even
 		s.Debug = os.Stdout
 	}
 
+	if onlyAddress != "" {
+		log.Printf("IMAP server restricted to single address: %s", onlyAddress)
+	}
 	if s.TLSConfig != nil {
 		log.Println("IMAP server listening with TLS on", s.Addr)
 		return s.ListenAndServeTLS()
@@ -219,9 +235,12 @@ Global options:
 		Path to the certificate key to use for incoming connections (Optional)
 	-tls-client-ca /path/to/ca.pem
 		If set, clients must provide a certificate signed by the given CA (Optional)
+	-only-address <email>
+		Restrict IMAP and SMTP access to a single enabled ProtonMail address (also accepted after serve, imap, and smtp)
 
 Environment variables:
 	HYDROXIDE_BRIDGE_PASS	Don't prompt for the bridge password, use this variable instead
+	HYDROXIDE_ONLY_ADDRESS	Fallback for -only-address when the CLI flag is not set
 `
 
 func main() {
@@ -244,12 +263,20 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "Path to the certificate to use for incoming connections")
 	tlsCertKey := flag.String("tls-key", "", "Path to the certificate key to use for incoming connections")
 	tlsClientCA := flag.String("tls-client-ca", "", "If set, clients must provide a certificate signed by the given CA")
+	onlyAddressGlobal := flag.String("only-address", "", "Restrict IMAP and SMTP access to a single enabled ProtonMail address")
 
 	authCmd := flag.NewFlagSet("auth", flag.ExitOnError)
 	exportSecretKeysCmd := flag.NewFlagSet("export-secret-keys", flag.ExitOnError)
 	importMessagesCmd := flag.NewFlagSet("import-messages", flag.ExitOnError)
 	exportMessagesCmd := flag.NewFlagSet("export-messages", flag.ExitOnError)
 	sendmailCmd := flag.NewFlagSet("sendmail", flag.ExitOnError)
+	smtpCmd := flag.NewFlagSet("smtp", flag.ExitOnError)
+	imapCmd := flag.NewFlagSet("imap", flag.ExitOnError)
+	serveCmd := flag.NewFlagSet("serve", flag.ExitOnError)
+
+	smtpOnlyAddress := smtpCmd.String("only-address", "", "Restrict SMTP access to a single enabled ProtonMail address")
+	imapOnlyAddress := imapCmd.String("only-address", "", "Restrict IMAP access to a single enabled ProtonMail address")
+	serveOnlyAddress := serveCmd.String("only-address", "", "Restrict IMAP and SMTP access to a single enabled ProtonMail address")
 
 	flag.Usage = func() {
 		fmt.Print(usage)
@@ -507,20 +534,30 @@ func main() {
 			log.Fatal(err)
 		}
 	case "smtp":
+		smtpCmd.Parse(flag.Args()[1:])
+		onlyAddress := resolveOnlyAddress(*smtpOnlyAddress, *onlyAddressGlobal, os.Getenv("HYDROXIDE_ONLY_ADDRESS"))
 		addr := *smtpHost + ":" + *smtpPort
 		authManager := auth.NewManager(newClient)
-		log.Fatal(listenAndServeSMTP(addr, debug, authManager, tlsConfig))
+		log.Fatal(listenAndServeSMTP(addr, debug, authManager, tlsConfig, onlyAddress))
 	case "imap":
+		imapCmd.Parse(flag.Args()[1:])
+		onlyAddress := resolveOnlyAddress(*imapOnlyAddress, *onlyAddressGlobal, os.Getenv("HYDROXIDE_ONLY_ADDRESS"))
 		addr := *imapHost + ":" + *imapPort
 		authManager := auth.NewManager(newClient)
 		eventsManager := events.NewManager()
-		log.Fatal(listenAndServeIMAP(addr, debug, authManager, eventsManager, tlsConfig))
+		log.Fatal(listenAndServeIMAP(addr, debug, authManager, eventsManager, tlsConfig, onlyAddress))
 	case "carddav":
 		addr := *carddavHost + ":" + *carddavPort
 		authManager := auth.NewManager(newClient)
 		eventsManager := events.NewManager()
 		log.Fatal(listenAndServeCardDAV(addr, authManager, eventsManager, tlsConfig))
 	case "serve":
+		serveCmd.Parse(flag.Args()[1:])
+		onlyAddress := resolveOnlyAddress(*serveOnlyAddress, *onlyAddressGlobal, os.Getenv("HYDROXIDE_ONLY_ADDRESS"))
+		if onlyAddress != "" && !*disableCardDAV {
+			log.Printf("WARNING: -only-address=%q does not isolate CardDAV because Proton contacts are account-wide; pass -disable-carddav to disable CardDAV", onlyAddress)
+		}
+
 		smtpAddr := *smtpHost + ":" + *smtpPort
 		imapAddr := *imapHost + ":" + *imapPort
 		carddavAddr := *carddavHost + ":" + *carddavPort
@@ -531,12 +568,12 @@ func main() {
 		done := make(chan error, 3)
 		if !*disableSMTP {
 			go func() {
-				done <- listenAndServeSMTP(smtpAddr, debug, authManager, tlsConfig)
+				done <- listenAndServeSMTP(smtpAddr, debug, authManager, tlsConfig, onlyAddress)
 			}()
 		}
 		if !*disableIMAP {
 			go func() {
-				done <- listenAndServeIMAP(imapAddr, debug, authManager, eventsManager, tlsConfig)
+				done <- listenAndServeIMAP(imapAddr, debug, authManager, eventsManager, tlsConfig, onlyAddress)
 			}()
 		}
 		if !*disableCardDAV {

@@ -1,6 +1,8 @@
 package imap
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -37,12 +39,14 @@ var systemFlags = []struct {
 }
 
 type user struct {
-	username    string
-	backend     *backend
-	c           *protonmail.Client
-	u           *protonmail.User
-	privateKeys openpgp.EntityList
-	addrs       []*protonmail.Address
+	username         string
+	backend          *backend
+	c                *protonmail.Client
+	u                *protonmail.User
+	privateKeys      openpgp.EntityList
+	addrs            []*protonmail.Address
+	allowedAddr      *protonmail.Address
+	allowedAddressID string
 
 	db             *database.User
 	eventsReceiver *events.Receiver
@@ -55,6 +59,16 @@ type user struct {
 	numClients int
 	mailboxes  map[string]*mailbox // indexed by label ID
 	flags      map[string]string   // indexed by label ID
+}
+
+func (u *user) isAllowedMessage(msg *protonmail.Message) bool {
+	if msg == nil {
+		return false
+	}
+	if u.allowedAddressID == "" {
+		return true
+	}
+	return msg.AddressID == u.allowedAddressID
 }
 
 func getUser(be *backend, username string, c *protonmail.Client, privateKeys openpgp.EntityList) (*user, error) {
@@ -90,24 +104,44 @@ func newUser(be *backend, username string, c *protonmail.Client, privateKeys ope
 		return nil, err
 	}
 
-	uu := &user{
-		username:    username,
-		backend:     be,
-		c:           c,
-		u:           u,
-		privateKeys: privateKeys,
-		addrs:       addrs,
-		eventSent:   make(chan struct{}),
-		numClients:  1,
+	var allowedAddr *protonmail.Address
+	var allowedAddressID string
+	if be.onlyAddress != "" {
+		allowedAddr, err = protonmail.ResolveAddress(addrs, be.onlyAddress)
+		if err != nil {
+			return nil, fmt.Errorf("imap only-address validation failed: %w", err)
+		}
+		allowedAddressID = allowedAddr.ID
+		addrs = []*protonmail.Address{allowedAddr}
 	}
 
-	db, err := database.Open(u.Name + ".db")
+	uu := &user{
+		username:         username,
+		backend:          be,
+		c:                c,
+		u:                u,
+		privateKeys:      privateKeys,
+		addrs:            addrs,
+		allowedAddr:      allowedAddr,
+		allowedAddressID: allowedAddressID,
+		eventSent:        make(chan struct{}),
+		numClients:       1,
+	}
+
+	dbName := u.Name + ".db"
+	if allowedAddressID != "" {
+		sum := sha256.Sum256([]byte(allowedAddressID))
+		dbName = fmt.Sprintf("%s-addr-%x.db", u.Name, sum[:8])
+	}
+
+	db, err := database.Open(dbName)
 	if err != nil {
 		return nil, err
 	}
 	uu.db = db
 
 	if err := uu.initMailboxes(); err != nil {
+		db.Close()
 		return nil, err
 	}
 
@@ -117,7 +151,11 @@ func newUser(be *backend, username string, c *protonmail.Client, privateKeys ope
 	go uu.receiveEvents(be.updates, ch)
 	uu.eventsReceiver = be.eventsManager.Register(c, u.Name, ch, done)
 
-	log.Printf("User %q logged in via IMAP", u.Name)
+	if allowedAddr != nil {
+		log.Printf("User %q logged in via IMAP (restricted to address %q)", u.Name, allowedAddr.Email)
+	} else {
+		log.Printf("User %q logged in via IMAP", u.Name)
+	}
 	return uu, nil
 }
 
@@ -190,15 +228,20 @@ func (u *user) initMailboxes() error {
 		}
 	}
 
-	counts, err := u.c.CountMessages("")
-	if err != nil {
-		return err
-	}
+	// When -only-address is enabled, do not use /messages/count because Proton
+	// returns account-wide counts across all addresses. Counts are computed
+	// exclusively from filtered messages in each mailbox.
+	if u.allowedAddressID == "" {
+		counts, err := u.c.CountMessages("")
+		if err != nil {
+			return err
+		}
 
-	for _, count := range counts {
-		if mbox, ok := u.mailboxes[count.LabelID]; ok {
-			mbox.total = count.Total
-			mbox.unread = count.Unread
+		for _, count := range counts {
+			if mbox, ok := u.mailboxes[count.LabelID]; ok {
+				mbox.total = count.Total
+				mbox.unread = count.Unread
+			}
 		}
 	}
 
@@ -304,130 +347,209 @@ func (u *user) poll() {
 	<-u.eventSent
 }
 
-func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *protonmail.Event) {
-	for event := range events {
-		var eventUpdates []imapbackend.Update
+func (u *user) handleEvent(event *protonmail.Event) []imapbackend.Update {
+	var eventUpdates []imapbackend.Update
 
-		if event.Refresh&protonmail.EventRefreshMail != 0 {
-			log.Println("Reinitializing the whole IMAP database")
+	if event.Refresh&protonmail.EventRefreshMail != 0 {
+		log.Println("Reinitializing the whole IMAP database")
 
-			u.Lock()
-			for _, mbox := range u.mailboxes {
-				if err := mbox.reset(); err != nil {
-					log.Printf("cannot reset mailbox %s: %v", mbox.name, err)
+		u.Lock()
+		for _, mbox := range u.mailboxes {
+			if err := mbox.reset(); err != nil {
+				log.Printf("cannot reset mailbox %s: %v", mbox.name, err)
+			}
+		}
+		u.Unlock()
+
+		if err := u.db.ResetMessages(); err != nil {
+			log.Printf("cannot reset user: %v", err)
+		}
+
+		if err := u.initMailboxes(); err != nil {
+			log.Printf("cannot reinitialize mailboxes: %v", err)
+		}
+		return eventUpdates
+	}
+
+	for _, eventMessage := range event.Messages {
+		switch eventMessage.Action {
+		case protonmail.EventCreate:
+			if u.allowedAddressID != "" && !u.isAllowedMessage(eventMessage.Created) {
+				continue
+			}
+
+			log.Println("Received create event for message", eventMessage.ID)
+			seqNums, err := u.db.CreateMessage(eventMessage.Created)
+			if err != nil {
+				log.Printf("cannot handle create event for message %s: cannot create message in local DB: %v", eventMessage.ID, err)
+				break
+			}
+
+			// TODO: what if the message was already in the local DB?
+			for labelID, seqNum := range seqNums {
+				if mbox := u.getMailboxByLabel(labelID); mbox != nil {
+					messagesCount := seqNum
+					if u.allowedAddressID != "" {
+						if total, ok := mbox.refreshCounts(); ok {
+							messagesCount = uint32(total)
+						}
+					}
+					update := new(imapbackend.MailboxUpdate)
+					update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+					update.MailboxStatus = imap.NewMailboxStatus(mbox.name, []imap.StatusItem{imap.StatusMessages})
+					update.MailboxStatus.Messages = messagesCount
+					eventUpdates = append(eventUpdates, update)
 				}
 			}
-			u.Unlock()
-
-			if err := u.db.ResetMessages(); err != nil {
-				log.Printf("cannot reset user: %v", err)
-			}
-
-			if err := u.initMailboxes(); err != nil {
-				log.Printf("cannot reinitialize mailboxes: %v", err)
-			}
-		} else {
-			for _, eventMessage := range event.Messages {
-				switch eventMessage.Action {
-				case protonmail.EventCreate:
-					log.Println("Received create event for message", eventMessage.ID)
-					seqNums, err := u.db.CreateMessage(eventMessage.Created)
-					if err != nil {
-						log.Printf("cannot handle create event for message %s: cannot create message in local DB: %v", eventMessage.ID, err)
-						break
-					}
-
-					// TODO: what if the message was already in the local DB?
-					for labelID, seqNum := range seqNums {
-						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
-							update := new(imapbackend.MailboxUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
-							update.MailboxStatus = imap.NewMailboxStatus(mbox.name, []imap.StatusItem{imap.StatusMessages})
-							update.MailboxStatus.Messages = seqNum
-							eventUpdates = append(eventUpdates, update)
-						}
-					}
-				case protonmail.EventUpdate, protonmail.EventUpdateFlags:
-					log.Println("Received update event for message", eventMessage.ID)
-					createdSeqNums, deletedSeqNums, err := u.db.UpdateMessage(eventMessage.ID, eventMessage.Updated)
-					if err != nil {
-						log.Printf("cannot handle update event for message %s: cannot update message in local DB: %v", eventMessage.ID, err)
-						break
-					}
-
-					for labelID, seqNum := range createdSeqNums {
-						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
-							update := new(imapbackend.MailboxUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
-							update.MailboxStatus = imap.NewMailboxStatus(mbox.name, []imap.StatusItem{imap.StatusMessages})
-							update.MailboxStatus.Messages = seqNum
-							eventUpdates = append(eventUpdates, update)
-						}
-					}
-					for labelID, seqNum := range deletedSeqNums {
-						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
-							update := new(imapbackend.ExpungeUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
-							update.SeqNum = seqNum
-							eventUpdates = append(eventUpdates, update)
-						}
-					}
-
-					// Send message updates
-					msg, err := u.db.Message(eventMessage.ID)
-					if err != nil {
-						log.Printf("cannot handle update event for message %s: cannot get updated message from local DB: %v", eventMessage.ID, err)
-						break
-					}
-					for _, labelID := range msg.LabelIDs {
-						if _, created := createdSeqNums[labelID]; created {
-							// This message has been added to the label's mailbox
-							// No need to send a message update
-							continue
-						}
-
-						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
-							seqNum, _, err := mbox.db.FromApiID(eventMessage.ID)
-							if err != nil {
-								log.Printf("cannot handle update event for message %s: cannot get message sequence number in %s: %v", eventMessage.ID, mbox.name, err)
-								continue
-							}
-
-							update := new(imapbackend.MessageUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
-							update.Message = imap.NewMessage(seqNum, []imap.FetchItem{imap.FetchFlags})
-							update.Message.Flags = mbox.fetchFlags(msg)
-							eventUpdates = append(eventUpdates, update)
-						}
-					}
-				case protonmail.EventDelete:
-					log.Println("Received delete event for message", eventMessage.ID)
+		case protonmail.EventUpdate, protonmail.EventUpdateFlags:
+			if u.allowedAddressID != "" {
+				existing, err := u.db.Message(eventMessage.ID)
+				if err == database.ErrNotFound {
+					continue
+				} else if err != nil {
+					log.Printf("cannot handle update event for message %s: cannot read local DB: %v", eventMessage.ID, err)
+					continue
+				}
+				if !u.isAllowedMessage(existing) {
+					_, _ = u.db.DeleteMessage(eventMessage.ID)
+					continue
+				}
+				if eventMessage.Updated != nil && eventMessage.Updated.AddressID != "" && eventMessage.Updated.AddressID != u.allowedAddressID {
 					seqNums, err := u.db.DeleteMessage(eventMessage.ID)
 					if err != nil {
-						log.Printf("cannot handle delete event for message %s: cannot delete message from local DB: %v", eventMessage.ID, err)
-						break
+						log.Printf("cannot handle address change on update event for message %s: %v", eventMessage.ID, err)
+						continue
 					}
-
 					for labelID, seqNum := range seqNums {
 						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
+							mbox.refreshCounts()
 							update := new(imapbackend.ExpungeUpdate)
 							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
 							update.SeqNum = seqNum
 							eventUpdates = append(eventUpdates, update)
 						}
 					}
+					continue
 				}
 			}
 
-			u.Lock()
-			for _, count := range event.MessageCounts {
-				if mbox, ok := u.mailboxes[count.LabelID]; ok {
-					mbox.total = count.Total
-					mbox.unread = count.Unread
+			log.Println("Received update event for message", eventMessage.ID)
+			createdSeqNums, deletedSeqNums, err := u.db.UpdateMessage(eventMessage.ID, eventMessage.Updated)
+			if err != nil {
+				log.Printf("cannot handle update event for message %s: cannot update message in local DB: %v", eventMessage.ID, err)
+				break
+			}
+
+			for labelID, seqNum := range createdSeqNums {
+				if mbox := u.getMailboxByLabel(labelID); mbox != nil {
+					messagesCount := seqNum
+					if u.allowedAddressID != "" {
+						if total, ok := mbox.refreshCounts(); ok {
+							messagesCount = uint32(total)
+						}
+					}
+					update := new(imapbackend.MailboxUpdate)
+					update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+					update.MailboxStatus = imap.NewMailboxStatus(mbox.name, []imap.StatusItem{imap.StatusMessages})
+					update.MailboxStatus.Messages = messagesCount
+					eventUpdates = append(eventUpdates, update)
 				}
 			}
-			u.Unlock()
+			for labelID, seqNum := range deletedSeqNums {
+				if mbox := u.getMailboxByLabel(labelID); mbox != nil {
+					if u.allowedAddressID != "" {
+						mbox.refreshCounts()
+					}
+					update := new(imapbackend.ExpungeUpdate)
+					update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+					update.SeqNum = seqNum
+					eventUpdates = append(eventUpdates, update)
+				}
+			}
+
+			// Send message updates
+			msg, err := u.db.Message(eventMessage.ID)
+			if err != nil {
+				log.Printf("cannot handle update event for message %s: cannot get updated message from local DB: %v", eventMessage.ID, err)
+				break
+			}
+			for _, labelID := range msg.LabelIDs {
+				if mbox := u.getMailboxByLabel(labelID); mbox != nil && u.allowedAddressID != "" {
+					mbox.refreshCounts()
+				}
+				if _, created := createdSeqNums[labelID]; created {
+					// This message has been added to the label's mailbox
+					// No need to send a message update
+					continue
+				}
+
+				if mbox := u.getMailboxByLabel(labelID); mbox != nil {
+					seqNum, _, err := mbox.db.FromApiID(eventMessage.ID)
+					if err != nil {
+						log.Printf("cannot handle update event for message %s: cannot get message sequence number in %s: %v", eventMessage.ID, mbox.name, err)
+						continue
+					}
+
+					update := new(imapbackend.MessageUpdate)
+					update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+					update.Message = imap.NewMessage(seqNum, []imap.FetchItem{imap.FetchFlags})
+					update.Message.Flags = mbox.fetchFlags(msg)
+					eventUpdates = append(eventUpdates, update)
+				}
+			}
+		case protonmail.EventDelete:
+			if u.allowedAddressID != "" {
+				existing, err := u.db.Message(eventMessage.ID)
+				if err == database.ErrNotFound {
+					continue
+				} else if err != nil {
+					log.Printf("cannot handle delete event for message %s: cannot read local DB: %v", eventMessage.ID, err)
+					continue
+				}
+				if !u.isAllowedMessage(existing) {
+					_, _ = u.db.DeleteMessage(eventMessage.ID)
+					continue
+				}
+			}
+
+			log.Println("Received delete event for message", eventMessage.ID)
+			seqNums, err := u.db.DeleteMessage(eventMessage.ID)
+			if err != nil {
+				log.Printf("cannot handle delete event for message %s: cannot delete message from local DB: %v", eventMessage.ID, err)
+				break
+			}
+
+			for labelID, seqNum := range seqNums {
+				if mbox := u.getMailboxByLabel(labelID); mbox != nil {
+					if u.allowedAddressID != "" {
+						mbox.refreshCounts()
+					}
+					update := new(imapbackend.ExpungeUpdate)
+					update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+					update.SeqNum = seqNum
+					eventUpdates = append(eventUpdates, update)
+				}
+			}
 		}
+	}
+
+	if u.allowedAddressID == "" {
+		u.Lock()
+		for _, count := range event.MessageCounts {
+			if mbox, ok := u.mailboxes[count.LabelID]; ok {
+				mbox.total = count.Total
+				mbox.unread = count.Unread
+			}
+		}
+		u.Unlock()
+	}
+
+	return eventUpdates
+}
+
+func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *protonmail.Event) {
+	for event := range events {
+		eventUpdates := u.handleEvent(event)
 
 		for _, update := range eventUpdates {
 			updates <- update

@@ -168,32 +168,34 @@ type MessageFilter struct {
 
 func (c *Client) ListMessages(filter *MessageFilter) (total int, messages []*Message, err error) {
 	v := url.Values{}
-	if filter.Page != 0 {
-		v.Set("Page", strconv.Itoa(filter.Page))
-	}
-	if filter.PageSize != 0 {
-		v.Set("PageSize", strconv.Itoa(filter.PageSize))
-	}
-	if filter.Limit != 0 {
-		v.Set("Limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.Label != "" {
-		v.Set("Label", filter.Label)
-	}
-	if filter.Sort != "" {
-		v.Set("Sort", filter.Sort)
-	}
-	if filter.Asc {
-		v.Set("Desc", "0")
-	}
-	if filter.Conversation != "" {
-		v.Set("Conversation", filter.Conversation)
-	}
-	if filter.AddressID != "" {
-		v.Set("AddressID", filter.AddressID)
-	}
-	if filter.ExternalID != "" {
-		v.Set("ExternalID", filter.ExternalID)
+	if filter != nil {
+		if filter.Page != 0 {
+			v.Set("Page", strconv.Itoa(filter.Page))
+		}
+		if filter.PageSize != 0 {
+			v.Set("PageSize", strconv.Itoa(filter.PageSize))
+		}
+		if filter.Limit != 0 {
+			v.Set("Limit", strconv.Itoa(filter.Limit))
+		}
+		if filter.Label != "" {
+			v.Set("Label", filter.Label)
+		}
+		if filter.Sort != "" {
+			v.Set("Sort", filter.Sort)
+		}
+		if filter.Asc {
+			v.Set("Desc", "0")
+		}
+		if filter.Conversation != "" {
+			v.Set("Conversation", filter.Conversation)
+		}
+		if filter.AddressID != "" {
+			v.Set("AddressID", filter.AddressID)
+		}
+		if filter.ExternalID != "" {
+			v.Set("ExternalID", filter.ExternalID)
+		}
 	}
 
 	req, err := c.newRequest(http.MethodGet, "/messages?"+v.Encode(), nil)

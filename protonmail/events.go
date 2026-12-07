@@ -57,6 +57,7 @@ type EventMessageUpdate struct {
 	IsReplied    *int
 	IsRepliedAll *int
 	IsForwarded  *int
+	AddressID    string
 
 	// Only populated for EventUpdateFlags
 	LabelIDs        []string
@@ -111,6 +112,9 @@ func (update *EventMessageUpdate) Patch(msg *Message) {
 	}
 	if update.IsForwarded != nil {
 		msg.IsForwarded = *update.IsForwarded
+	}
+	if update.AddressID != "" {
+		msg.AddressID = update.AddressID
 	}
 
 	if update.LabelIDs != nil {

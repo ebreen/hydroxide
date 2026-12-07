@@ -59,7 +59,55 @@ func (mbox *mailbox) Info() (*imap.MailboxInfo, error) {
 	}, nil
 }
 
+func (mbox *mailbox) countAllowedLocked() (int, int, error) {
+	var total, unread int
+	err := mbox.db.ForEach(func(seqNum, uid uint32, apiID string) error {
+		msg, err := mbox.u.db.Message(apiID)
+		if err == database.ErrNotFound {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !mbox.u.isAllowedMessage(msg) {
+			return nil
+		}
+		total++
+		if msg.Unread != 0 {
+			unread++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	mbox.total = total
+	mbox.unread = unread
+	return total, unread, nil
+}
+
+func (mbox *mailbox) refreshCounts() (int, bool) {
+	mbox.Lock()
+	defer mbox.Unlock()
+
+	if !mbox.initialized {
+		return 0, false
+	}
+	total, _, err := mbox.countAllowedLocked()
+	if err != nil {
+		log.Printf("cannot recount mailbox %s: %v", mbox.name, err)
+		return mbox.total, true
+	}
+	return total, true
+}
+
 func (mbox *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error) {
+	if mbox.u.allowedAddressID != "" {
+		if err := mbox.init(); err != nil {
+			return nil, err
+		}
+	}
+
 	mbox.u.Lock()
 	flags := []string{imap.SeenFlag, imap.DeletedFlag}
 	permFlags := []string{imap.SeenFlag, imap.DeletedFlag}
@@ -76,6 +124,12 @@ func (mbox *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error
 
 	mbox.Lock()
 	defer mbox.Unlock()
+
+	if mbox.u.allowedAddressID != "" {
+		if _, _, err := mbox.countAllowedLocked(); err != nil {
+			return nil, err
+		}
+	}
 
 	for _, name := range items {
 		switch name {
@@ -116,16 +170,17 @@ func (mbox *mailbox) sync() error {
 	}
 
 	filter := &protonmail.MessageFilter{
-		PageSize: 150,
-		Label:    mbox.label,
-		Sort:     "ID",
-		Asc:      true,
+		PageSize:  150,
+		Label:     mbox.label,
+		Sort:      "ID",
+		Asc:       true,
+		AddressID: mbox.u.allowedAddressID,
 	}
 
 	total := -1
 	for {
 		offset := filter.PageSize * filter.Page
-		if total >= 0 && offset > total {
+		if total >= 0 && offset >= total {
 			break
 		}
 
@@ -135,12 +190,33 @@ func (mbox *mailbox) sync() error {
 		if err != nil {
 			return err
 		}
+		if len(page) == 0 {
+			break
+		}
 
-		if err := mbox.db.Sync(page); err != nil {
-			return err
+		filtered := page
+		if mbox.u.allowedAddressID != "" {
+			filtered = make([]*protonmail.Message, 0, len(page))
+			for _, msg := range page {
+				if mbox.u.isAllowedMessage(msg) {
+					filtered = append(filtered, msg)
+				}
+			}
+		}
+
+		if len(filtered) > 0 {
+			if err := mbox.db.Sync(filtered); err != nil {
+				return err
+			}
 		}
 
 		filter.Page++
+	}
+
+	if mbox.u.allowedAddressID != "" {
+		if _, _, err := mbox.countAllowedLocked(); err != nil {
+			return err
+		}
 	}
 
 	log.Printf("Synchronizing mailbox %v: done.", mbox.name)
@@ -219,6 +295,9 @@ func (mbox *mailbox) fetchMessage(isUid bool, id uint32, items []imap.FetchItem)
 	if err != nil {
 		return nil, err
 	}
+	if !mbox.u.isAllowedMessage(msg) {
+		return nil, database.ErrNotFound
+	}
 
 	fetched := imap.NewMessage(seqNum, items)
 	for _, item := range items {
@@ -278,7 +357,9 @@ func (mbox *mailbox) ListMessages(uid bool, seqSet *imap.SeqSet, items []imap.Fe
 				}
 				stop = uidNext - 1
 			} else {
+				mbox.Lock()
 				stop = uint32(mbox.total)
+				mbox.Unlock()
 			}
 		}
 
@@ -417,6 +498,9 @@ func (mbox *mailbox) SearchMessages(isUID bool, c *imap.SearchCriteria) ([]uint3
 		if err != nil {
 			return err
 		}
+		if !mbox.u.isAllowedMessage(msg) {
+			return nil
+		}
 
 		if mbox.matchMessage(seqNum, uid, msg, c) {
 			if isUID {
@@ -450,12 +534,29 @@ func (mbox *mailbox) CreateMessage(flags []string, date time.Time, body imap.Lit
 		return err
 	}
 
-	_, err = createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, body)
+	if mbox.u.allowedAddressID != "" && mbox.u.allowedAddr == nil {
+		return errors.New("allowed address is unavailable")
+	}
+
+	_, err = createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, mbox.u.allowedAddr, body)
 	if err != nil {
 		return err
 	}
 
 	return mbox.Poll()
+}
+
+func (mbox *mailbox) verifyAllowedAPIIDs(apiIDs []string) error {
+	if mbox.u.allowedAddressID == "" {
+		return nil
+	}
+	for _, apiID := range apiIDs {
+		msg, err := mbox.u.db.Message(apiID)
+		if err != nil || !mbox.u.isAllowedMessage(msg) {
+			return errAddressNotAllowed
+		}
+	}
+	return nil
 }
 
 func (mbox *mailbox) fromSeqSet(isUID bool, seqSet *imap.SeqSet) ([]string, error) {
@@ -473,7 +574,13 @@ func (mbox *mailbox) fromSeqSet(isUID bool, seqSet *imap.SeqSet) ([]string, erro
 		}
 		return nil
 	})
-	return apiIDs, err
+	if err != nil {
+		return nil, err
+	}
+	if err := mbox.verifyAllowedAPIIDs(apiIDs); err != nil {
+		return nil, err
+	}
+	return apiIDs, nil
 }
 
 func (mbox *mailbox) UpdateMessagesFlags(uid bool, seqSet *imap.SeqSet, op imap.FlagsOp, flags []string) error {
@@ -484,6 +591,9 @@ func (mbox *mailbox) UpdateMessagesFlags(uid bool, seqSet *imap.SeqSet, op imap.
 	apiIDs, err := mbox.fromSeqSet(uid, seqSet)
 	if err != nil {
 		return err
+	}
+	if len(apiIDs) == 0 {
+		return nil
 	}
 
 	// TODO: imap.SetFlags should remove currently set flags
@@ -544,6 +654,9 @@ func (mbox *mailbox) CopyMessages(uid bool, seqSet *imap.SeqSet, destName string
 	if err != nil {
 		return err
 	}
+	if len(apiIDs) == 0 {
+		return nil
+	}
 
 	dest := mbox.u.getMailbox(destName)
 	if dest == nil {
@@ -564,6 +677,9 @@ func (mbox *mailbox) MoveMessages(uid bool, seqSet *imap.SeqSet, destName string
 	apiIDs, err := mbox.fromSeqSet(uid, seqSet)
 	if err != nil {
 		return err
+	}
+	if len(apiIDs) == 0 {
+		return nil
 	}
 
 	dest := mbox.u.getMailbox(destName)
@@ -598,9 +714,19 @@ func (mbox *mailbox) Expunge() error {
 	}
 	mbox.Unlock()
 
+	if err := mbox.verifyAllowedAPIIDs(apiIDs); err != nil {
+		return err
+	}
+
 	if err := mbox.u.c.DeleteMessages(apiIDs); err != nil {
 		return err
 	}
+
+	mbox.Lock()
+	for _, apiID := range apiIDs {
+		delete(mbox.deleted, apiID)
+	}
+	mbox.Unlock()
 
 	return mbox.Poll()
 }
